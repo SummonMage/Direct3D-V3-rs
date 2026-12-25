@@ -803,6 +803,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "mage-inference"
 version = "0.1.0"
+source = "git+https://github.com/SummonMage/MAGE-Inference-rs.git?rev=c17547da3c669f8d50b953ffc1a8136156ae88ba#c17547da3c669f8d50b953ffc1a8136156ae88ba"
 dependencies = [
  "ash",
  "bytemuck",

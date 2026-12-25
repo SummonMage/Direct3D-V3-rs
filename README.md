@@ -5,7 +5,7 @@ Experimental Rust geometry refiner based on
 It needs **both** a coarse triangle mesh and an aligned image. It does not generate the
 initial mesh, remove backgrounds, transfer materials or generate textures.
 
-Keep `MAGE-Inference-rs` beside this checkout. The `direct3d_v3::refine` library entry
+Cargo fetches a pinned `MAGE-Inference-rs`. The `direct3d_v3::refine` library entry
 point and CLI share the same implementation. MAGE provides GGUF reading, seeded noise,
 Vulkan device management and attention. A WGSL kernel consumes signed INT8 weights
 with one float scale per 32 weights. Image encoding, sparse indexing, some tensor
