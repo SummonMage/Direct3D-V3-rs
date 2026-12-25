@@ -39,7 +39,7 @@ fn sample(
     coords: &[[usize; 3]],
     cond: &Tensor,
     opt: &Options,
-    mut progress: impl FnMut(usize, usize),
+    mut progress: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<Vec<f32>> {
     let mut rng = mage_inference::noise::Noise::new(opt.seed);
     let shape = (coords.len(), 512);
@@ -58,7 +58,7 @@ fn sample(
             let next = (i + 1) as f64 / opt.steps as f64;
             state = ((state * next)? + (noise()? * (1. - next))?)?;
         }
-        progress(i + 1, opt.steps);
+        progress(i + 1, opt.steps)?;
     }
     Ok(state.flatten_all()?.to_vec1()?)
 }
@@ -70,7 +70,22 @@ pub fn refine(
     encoder: &Path,
     geometry: &Path,
     opt: &Options,
-    progress: impl FnMut(usize, usize),
+    mut progress: impl FnMut(usize, usize),
+) -> Result<mesh::Mesh> {
+    refine_checked(coarse, image, encoder, geometry, opt, |step, total| {
+        progress(step, total);
+        Ok(())
+    })
+}
+
+/// Return an error from the step callback to stop before the next step or extraction.
+pub fn refine_checked(
+    coarse: &mesh::Mesh,
+    image: &Path,
+    encoder: &Path,
+    geometry: &Path,
+    opt: &Options,
+    progress: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<mesh::Mesh> {
     ensure!(
         matches!(opt.resolution, 512 | 1024 | 1536),
@@ -108,7 +123,7 @@ fn checkpoint_smoke() -> Result<()> {
     ensure!(cond.dims2()? == (1029, 5120));
     let w = Weights::load(&root.join("shape.safetensors"), opt.vulkan, 512)?;
     let coords = [[15, 16, 16], [16, 16, 16], [32, 32, 32]];
-    let sdf = sample(&w, &coords, &cond, &opt, |_, _| {})?;
+    let sdf = sample(&w, &coords, &cond, &opt, |_, _| Ok(()))?;
     ensure!(
         sdf.len() == 1536
             && sdf.iter().all(|s| s.is_finite())
