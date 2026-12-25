@@ -1,0 +1,26 @@
+[package]
+name = "direct3d-v3"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+vulkan = ["mage-inference/vulkan", "dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[dependencies]
+mage-inference = { path = "../MAGE-Inference-rs" }
+anyhow = "1"
+candle-core = "0.9.2"
+half = "2.7"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+safetensors = "0.7"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
+serde_json = "1"
+tobj = "4"
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "wgsl"], optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", optional = true }
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+debug = 0
