@@ -1,16 +1,16 @@
-//! Pixel attention decoder for 8³ SDF patches.
+//! Pixel attention decoder for 8³ SDF and albedo patches.
 use crate::{Weights, ops};
 use anyhow::{Result, ensure};
 use candle_core::Tensor;
 
 const PIXELS: usize = 512;
-const CHANNELS: usize = 4;
 const CHUNK: usize = 1024;
 const EPS: f64 = 1e-6;
 
-// Each row is one pixel, with six consecutive vectors of CHANNELS values.
+// Each pixel has six vectors: 4 hidden values for geometry, 8 for texture.
 fn field(modulation: &Tensor, index: usize) -> Result<Tensor> {
-    Ok(modulation.narrow(1, index * CHANNELS, CHANNELS)?)
+    let hidden = modulation.dim(1)? / 6;
+    Ok(modulation.narrow(1, index * hidden, hidden)?)
 }
 
 fn modulate(
@@ -30,10 +30,9 @@ fn modulate(
 
 pub fn decode(w: &Weights, coords: &[[usize; 3]], x: &Tensor, s: &Tensor) -> Result<Tensor> {
     let n = coords.len();
-    ensure!(
-        x.dims2()? == (n, PIXELS),
-        "expected one 8³ patch per coordinate"
-    );
+    let channels = x.dim(1)? / PIXELS;
+    ensure!(x.dims2()? == (n, PIXELS * channels) && matches!(channels, 1 | 3 | 4),
+            "expected one 8³ patch per coordinate");
     ensure!(
         s.dims2()? == (n, 1536),
         "expected 1536 conditioning channels"
@@ -45,19 +44,20 @@ pub fn decode(w: &Weights, coords: &[[usize; 3]], x: &Tensor, s: &Tensor) -> Res
     let mut chunks = Vec::new();
     for start in (0..n).step_by(CHUNK) {
         let len = CHUNK.min(n - start);
-        let pixels = x.narrow(0, start, len)?.reshape((len * PIXELS, 1))?;
+        let pixels = x.narrow(0, start, len)?.reshape((len * PIXELS, channels))?;
         chunks.push(ops::linear(w, "decoder.input_proj", &pixels)?);
     }
 
+    let hidden = chunks[0].dim(1)?;
     for block in 0..2 {
         let prefix = format!("decoder.res_blocks.{block}");
         let linear =
             |name: &str, input: &Tensor| ops::linear(w, &format!("{prefix}.{name}"), input);
-        // Recompute modulation in the second pass rather than storing 12288
+        // Recompute modulation in the second pass rather than storing up to 24576
         // floats per token while attention runs on the compact representation.
         let modulation = |start: usize, len: usize| -> Result<Tensor> {
             Ok(linear("adaLN_modulation.1", &s.narrow(0, start, len)?)?
-                .reshape((len * PIXELS, 6 * CHANNELS))?)
+                .reshape((len * PIXELS, 6 * hidden))?)
         };
         let mut compact = Vec::with_capacity(chunks.len());
         for (i, pixels) in chunks.iter().enumerate() {
@@ -66,7 +66,7 @@ pub fn decode(w: &Weights, coords: &[[usize; 3]], x: &Tensor, s: &Tensor) -> Res
             let y = modulate(w, &format!("{prefix}.norm1"), pixels, &m, 0)?;
             compact.push(linear(
                 "compact_proj",
-                &y.reshape((len, PIXELS * CHANNELS))?,
+                &y.reshape((len, PIXELS * hidden))?,
             )?);
         }
         let compact = Tensor::cat(&compact, 0)?;
@@ -76,7 +76,7 @@ pub fn decode(w: &Weights, coords: &[[usize; 3]], x: &Tensor, s: &Tensor) -> Res
             let start = i * CHUNK;
             let m = modulation(start, len)?;
             let delta = linear("compact_unproj", &attended.narrow(0, start, len)?)?
-                .reshape((len * PIXELS, CHANNELS))?;
+                .reshape((len * PIXELS, hidden))?;
             let residual = pixels.add(&field(&m, 2)?.mul(&delta)?)?;
             let y = modulate(w, &format!("{prefix}.norm2"), &residual, &m, 3)?;
             let hidden = linear("mlp.fc1", &y)?.gelu_erf()?;
@@ -88,7 +88,7 @@ pub fn decode(w: &Weights, coords: &[[usize; 3]], x: &Tensor, s: &Tensor) -> Res
         *pixels = ops::linear(w, "decoder.final_layer.linear", &ops::norm(pixels, EPS)?)?;
     }
     Ok(Tensor::cat(&chunks, 0)?
-        .reshape((n, PIXELS))?
+        .reshape((n, PIXELS * if channels == 1 { 1 } else { 3 }))?
         .clamp(-1f32, 1f32)?)
 }
 

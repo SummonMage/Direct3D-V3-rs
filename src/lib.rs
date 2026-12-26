@@ -1,6 +1,7 @@
 mod decoder;
 mod dino;
 mod dit;
+pub mod texture;
 pub mod io;
 pub mod mesh;
 mod ops;

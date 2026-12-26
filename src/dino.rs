@@ -53,7 +53,38 @@ fn preprocess(path: &Path, size: usize) -> Result<Tensor> {
     let base = imageops::resize(&square, 1536, 1536, imageops::FilterType::Triangle);
     let rgb = image::DynamicImage::ImageRgb8(base).into_rgb32f();
     let n = u32::try_from(size)?;
-    let mut rgb = imageops::resize(&rgb, n, n, imageops::FilterType::CatmullRom);
+    let rgb = imageops::resize(&rgb, n, n, imageops::FilterType::CatmullRom);
+    patches(rgb, size)
+}
+
+fn texture_image(image: &RgbaImage, side: u32) -> Result<image::Rgb32FImage> {
+    // Albedo uses RGB, an alpha crop and 90% coverage on a black background.
+    let (mut left, mut top, mut right, mut bottom) = (image.width(), image.height(), 0, 0);
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if pixel[3] > 127 {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    ensure!(right > left && bottom > top, "empty texture conditioning image");
+    let (w, h) = (right - left, bottom - top);
+    let scale = 0.9 * side as f32 / w.max(h) as f32;
+    let width = (w as f32 * scale).round().max(1.) as u32;
+    let height = (h as f32 * scale).round().max(1.) as u32;
+    let crop = imageops::crop_imm(image, left, top, w, h).to_image();
+    let rgb = image::Rgb32FImage::from_fn(w, h, |x, y| {
+        let p = crop.get_pixel(x, y);
+        Rgb(std::array::from_fn(|i| f32::from(p[i]) * f32::from(p[3]) / (255. * 255.)))
+    });
+    let foreground = imageops::resize(&rgb, width, height, imageops::FilterType::CatmullRom);
+    let mut canvas = image::Rgb32FImage::new(side, side);
+    imageops::replace(&mut canvas, &foreground, ((side-width)/2).into(), ((side-height)/2).into());
+    Ok(canvas)
+}
+
+fn patches(mut rgb: image::Rgb32FImage, size: usize) -> Result<Tensor> {
     for p in rgb.pixels_mut() {
         for c in 0..3 {
             p[c] = (p[c] - [0.485, 0.456, 0.406][c]) / [0.229, 0.224, 0.225][c];
@@ -157,8 +188,17 @@ pub fn encode(weights: &Path, image: &Path, size: usize) -> Result<Tensor> {
         size > 0 && size.is_multiple_of(PATCH),
         "DINO size must be a positive multiple of 16"
     );
+    encode_patches(weights, preprocess(image, size)?, size)
+}
+
+pub(crate) fn encode_texture(weights: &Path, image: &Path) -> Result<Tensor> {
+    let pixels = texture_image(&image::open(image)?.into_rgba8(), 1024)?;
+    encode_patches(weights, patches(pixels, 1024)?, 1024)
+}
+
+fn encode_patches(weights: &Path, pixels: Tensor, size: usize) -> Result<Tensor> {
     let mut w = Weights(Gguf::open(weights)?);
-    let patches = w.linear("patch_embed.proj", &preprocess(image, size)?)?;
+    let patches = w.linear("patch_embed.proj", &pixels)?;
     let cls = w.get("cls_token")?.squeeze(0)?;
     let registers = w.get("reg_token")?.squeeze(0)?;
     let mut x = Tensor::cat(&[cls, registers, patches], 0)?;

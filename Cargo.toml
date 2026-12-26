@@ -1,5 +1,6 @@
 [package]
 name = "direct3d-v3"
+default-run = "direct3d-v3"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"

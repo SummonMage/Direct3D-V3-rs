@@ -57,10 +57,20 @@ pub fn predict(
     cond: &Tensor,
     time: f32,
 ) -> Result<Tensor> {
-    ensure!(
-        x.dims2()? == (coords.len(), 512),
-        "expected one 8³ patch per coordinate"
-    );
+    predict_patches(w, coords, x, x, cond, time)
+}
+
+pub fn predict_patches(
+    w: &Weights,
+    coords: &[[usize; 3]],
+    x: &Tensor,
+    pixels: &Tensor,
+    cond: &Tensor,
+    time: f32,
+) -> Result<Tensor> {
+    let (count, width) = x.dims2()?;
+    ensure!(count == coords.len() && matches!(width, 512 | 1536 | 2048),
+            "expected one 8³ patch per coordinate");
     ensure!(
         cond.dims2()?.1 == 5120,
         "expected 5120 image features per token"
@@ -100,7 +110,7 @@ pub fn predict(
             skips.push(s.clone());
         }
     }
-    crate::decoder::decode(w, coords, x, &s)
+    crate::decoder::decode(w, coords, pixels, &s)
 }
 
 #[cfg(test)]
