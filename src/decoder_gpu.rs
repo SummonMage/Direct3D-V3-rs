@@ -2,8 +2,7 @@
 use crate::Weights;
 use anyhow::{Result, ensure};
 use candle_core::{Device, Tensor};
-use mage_inference::gpu::Vulkan;
-use wgpu::{BufferUsages as Usage, util::DeviceExt};
+use mage_inference::candle::dispatch::{Buffer, Graph, Vulkan};
 
 const SHADER: &str = r#"
 @group(0) @binding(0) var<storage, read> x: array<f32>;
@@ -59,8 +58,8 @@ fn mlp(@builtin(global_invocation_id) id: vec3u) {
 
 pub(super) struct Projection<'a> {
     gpu: &'a Vulkan,
-    pipe: wgpu::ComputePipeline,
-    params: wgpu::Buffer,
+    entry: &'static str,
+    params: Buffer,
     width: usize,
     outputs: usize,
 }
@@ -107,31 +106,10 @@ impl<'a> Projection<'a> {
             _ => return Ok(None),
         };
         data.resize(data.len().next_multiple_of(4), 0.);
-        let device = gpu.device();
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pixel decoder"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry),
-            layout: None,
-            module: &module,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        if let Some(err) = pollster::block_on(validation.pop()) {
-            anyhow::bail!("{err}");
-        }
-        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("pixel parameters"),
-            contents: bytemuck::cast_slice(&data),
-            usage: Usage::STORAGE,
-        });
+        let params = Graph::new(gpu).upload(bytemuck::cast_slice(&data))?;
         Ok(Some(Self {
             gpu,
-            pipe,
+            entry,
             params,
             width,
             outputs,
@@ -142,54 +120,13 @@ impl<'a> Projection<'a> {
         let (rows, width) = x.dims2()?;
         // At most 8 MiB per buffer and 4096 workgroups per decoder chunk.
         ensure!(width == self.width && (1..=super::CHUNK * super::PIXELS).contains(&rows));
-        let device = self.gpu.device();
-        let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("pixel input"),
-            contents: bytemuck::cast_slice(&x.flatten_all()?.to_vec1::<f32>()?),
-            usage: Usage::STORAGE,
-        });
-        let size = (rows * self.outputs * 4) as u64;
-        let allocate = |usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let output = allocate(Usage::STORAGE | Usage::COPY_SRC);
-        let staging = allocate(Usage::MAP_READ | Usage::COPY_DST);
+        let mut graph = Graph::new(self.gpu);
+        let input = graph.upload(bytemuck::cast_slice(&x.flatten_all()?.to_vec1::<f32>()?))?;
+        let output = graph.alloc(rows * self.outputs)?;
         let buffers = [&input, &self.params, &output];
-        let entries: [_; 3] = std::array::from_fn(|i| wgpu::BindGroupEntry {
-            binding: i as u32,
-            resource: buffers[i].as_entire_binding(),
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.pipe.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipe);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(rows.div_ceil(128) as u32, 1, 1);
-        }
-        encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, Some(size));
-        let index = self.gpu.queue().submit([encoder.finish()]);
-        let slice = staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        slice.map_async(wgpu::MapMode::Read, move |status| {
-            let _ = tx.send(status);
-        });
-        device.poll(wgpu::PollType::Wait {
-            submission_index: Some(index),
-            timeout: None,
-        })?;
-        rx.recv()??;
-        let values = bytemuck::cast_slice::<_, f32>(&slice.get_mapped_range()?).to_vec();
-        staging.unmap();
+        let groups = [rows.div_ceil(128) as u32, 1, 1];
+        graph.run(SHADER, self.entry, &buffers, groups)?;
+        let values = graph.read(&output)?;
         Ok(Tensor::from_vec(
             values,
             (rows, self.outputs),
@@ -201,7 +138,7 @@ impl<'a> Projection<'a> {
 #[test]
 #[ignore = "requires Vulkan hardware"]
 fn pixel_projections_match_candle() -> Result<()> {
-    let gpu = Vulkan::open(None, false)?;
+    let gpu = Vulkan::open()?;
     eprintln!("Vulkan: {}", gpu.info().name);
     let values = |n| {
         Tensor::from_vec(

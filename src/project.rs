@@ -1,7 +1,6 @@
 //! W8G32 and packed floating-point projections. Each group computes 32×32 outputs.
 use anyhow::{Result, ensure};
-use mage_inference::gpu::Vulkan;
-use wgpu::{BufferUsages as Usage, util::DeviceExt};
+use mage_inference::candle::dispatch::{Graph, Vulkan};
 
 pub(crate) const SHADER: &str = r#"
 @group(0) @binding(0) var<storage, read> x: array<vec4f>;
@@ -64,37 +63,6 @@ fn project(@builtin(workgroup_id) tile: vec3u, @builtin(local_invocation_id) t: 
 }
 "#;
 
-fn pipeline(device: &wgpu::Device) -> Result<wgpu::ComputePipeline> {
-    // Reuse the compiled shader across layers, but never across devices.
-    thread_local! {
-        static CACHE: std::cell::RefCell<Option<(wgpu::Device, wgpu::ComputePipeline)>> =
-            const { std::cell::RefCell::new(None) };
-    }
-    CACHE.with_borrow_mut(|cache| {
-        if let Some((_, pipe)) = cache.as_ref().filter(|(owner, _)| owner == device) {
-            return Ok(pipe.clone());
-        }
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("W8G32"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("W8G32"),
-            layout: None,
-            module: &shader,
-            entry_point: Some("project"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        if let Some(err) = pollster::block_on(validation.pop()) {
-            anyhow::bail!("{err}");
-        }
-        *cache = Some((device.clone(), pipe.clone()));
-        Ok(pipe)
-    })
-}
-
 pub enum Matrix<'a> {
     Int8(&'a [u8], &'a [f32]),
     F16(&'a [u8]),
@@ -133,8 +101,7 @@ pub fn project(
         return Ok(Vec::new());
     }
 
-    let device = gpu.device();
-    let limits = device.limits();
+    let limits = gpu.limits();
     // Cap individual allocations even on devices with multi-GiB bindings.
     let bytes = limits
         .max_storage_buffer_binding_size
@@ -150,91 +117,34 @@ pub fn project(
         .ok_or_else(|| anyhow::anyhow!("projection too large"))?;
     y.try_reserve_exact(len)?;
     y.resize(len, 0.0);
-    let pipe = pipeline(device)?;
-    let layout = pipe.get_bind_group_layout(0);
-    let upload = |label, contents: &[u8], usage| {
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents,
-            usage,
-        })
-    };
-    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let allocate = |label, usage| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: (batch * cols * 4) as u64,
-            usage,
-            mapped_at_creation: false,
-        })
-    };
-    let result = allocate("projection", Usage::STORAGE | Usage::COPY_SRC);
-    let staging = allocate("readback", Usage::MAP_READ | Usage::COPY_DST);
+    let mut graph = Graph::new(gpu);
     for start in (0..outputs).step_by(cols) {
         let n = cols.min(outputs - start);
         let first = start * width;
         let end = first + n * width;
-        let weights = upload("weights", &q[first * stride..end * stride], Usage::STORAGE);
+        let weights = graph.upload(&q[first * stride..end * stride])?;
         let factors = if stride == 1 {
             &scales[first / 32..end / 32]
         } else {
             &[1.0][..] // Unused binding for floating-point weights.
         };
-        let factors = upload("scales", bytemuck::cast_slice(factors), Usage::STORAGE);
-        let zero = upload("bias", &vec![0; n * 4], Usage::STORAGE);
+        let factors = graph.upload(bytemuck::cast_slice(factors))?;
+        let zero = graph.upload(&vec![0; n * 4])?;
         for (chunk, values) in x.chunks(batch * width).enumerate() {
             let m = values.len() / width;
-            let size = (m * n * 4) as u64;
-            let input = upload("input", bytemuck::cast_slice(values), Usage::STORAGE);
+            let input = graph.upload(bytemuck::cast_slice(values))?;
+            let result = graph.alloc(m * n)?;
             let dims = [(width / 32) as u32, m as u32, n as u32, stride as u32];
-            let shape = upload("shape", bytemuck::cast_slice(&dims), Usage::STORAGE);
+            let shape = graph.upload(bytemuck::cast_slice(&dims))?;
             let buffers = [&input, &weights, &factors, &result, &shape, &zero];
-            let entries: [_; 6] = std::array::from_fn(|i| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: buffers[i].as_entire_binding(),
-            });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("W8G32"),
-                layout: &layout,
-                entries: &entries,
-            });
-            let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&pipe);
-                pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(n.div_ceil(32) as u32, m.div_ceil(32) as u32, 1);
+            let groups = [n.div_ceil(32) as u32, m.div_ceil(32) as u32, 1];
+            graph.run(SHADER, "project", &buffers, groups)?;
+            let values = graph.read(&result)?;
+            let dst = &mut y[chunk * batch * outputs..];
+            for (row, src) in dst.chunks_exact_mut(outputs).zip(values.chunks_exact(n)) {
+                row[start..start + n].copy_from_slice(src);
             }
-            encoder.copy_buffer_to_buffer(&result, 0, &staging, 0, Some(size));
-            let index = gpu.queue().submit([encoder.finish()]);
-            let slice = staging.slice(..size);
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            slice.map_async(wgpu::MapMode::Read, move |status| {
-                let _ = tx.send(status);
-            });
-            device.poll(wgpu::PollType::Wait {
-                submission_index: Some(index),
-                timeout: None,
-            })?;
-            rx.recv()??;
-            {
-                let view = slice.get_mapped_range()?;
-                let dst = &mut y[chunk * batch * outputs..];
-                for (row, src) in dst
-                    .chunks_exact_mut(outputs)
-                    .zip(bytemuck::cast_slice(&view).chunks_exact(n))
-                {
-                    row[start..start + n].copy_from_slice(src);
-                }
-            }
-            staging.unmap();
         }
-    }
-    let invalid = pollster::block_on(validation.pop());
-    let exhausted = pollster::block_on(oom.pop());
-    if let Some(err) = invalid.or(exhausted) {
-        anyhow::bail!("{err}");
     }
     Ok(y)
 }
@@ -246,7 +156,7 @@ mod tests {
     #[test]
     #[ignore = "requires a hardware Vulkan adapter"]
     fn matches_cpu() -> Result<()> {
-        let gpu = Vulkan::open(None, false)?;
+        let gpu = Vulkan::open()?;
         let (rows, width, outputs) = (35, 96, 37);
         let x: Vec<_> = (0..rows * width)
             .map(|i| (i % 19) as f32 / 9. - 1.)
