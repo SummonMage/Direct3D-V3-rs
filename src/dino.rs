@@ -8,7 +8,7 @@ use half::f16;
 use image::{Rgb, RgbImage, RgbaImage, imageops};
 use mage_inference::gguf::{Gguf, Kind};
 
-use crate::ops::attention;
+use crate::weights::Weights as Model;
 
 const PATCH: usize = 16;
 const WIDTH: usize = 1280;
@@ -53,7 +53,38 @@ fn preprocess(path: &Path, size: usize) -> Result<Tensor> {
     let base = imageops::resize(&square, 1536, 1536, imageops::FilterType::Triangle);
     let rgb = image::DynamicImage::ImageRgb8(base).into_rgb32f();
     let n = u32::try_from(size)?;
-    let mut rgb = imageops::resize(&rgb, n, n, imageops::FilterType::CatmullRom);
+    let rgb = imageops::resize(&rgb, n, n, imageops::FilterType::CatmullRom);
+    patches(rgb, size)
+}
+
+fn texture_image(image: &RgbaImage, side: u32) -> Result<image::Rgb32FImage> {
+    // Albedo uses RGB, an alpha crop and 90% coverage on a black background.
+    let (mut left, mut top, mut right, mut bottom) = (image.width(), image.height(), 0, 0);
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if pixel[3] > 127 {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    ensure!(right > left && bottom > top, "empty texture conditioning image");
+    let (w, h) = (right - left, bottom - top);
+    let scale = 0.9 * side as f32 / w.max(h) as f32;
+    let width = (w as f32 * scale).round().max(1.) as u32;
+    let height = (h as f32 * scale).round().max(1.) as u32;
+    let crop = imageops::crop_imm(image, left, top, w, h).to_image();
+    let rgb = image::Rgb32FImage::from_fn(w, h, |x, y| {
+        let p = crop.get_pixel(x, y);
+        Rgb(std::array::from_fn(|i| f32::from(p[i]) * f32::from(p[3]) / (255. * 255.)))
+    });
+    let foreground = imageops::resize(&rgb, width, height, imageops::FilterType::CatmullRom);
+    let mut canvas = image::Rgb32FImage::new(side, side);
+    imageops::replace(&mut canvas, &foreground, ((side-width)/2).into(), ((side-height)/2).into());
+    Ok(canvas)
+}
+
+fn patches(mut rgb: image::Rgb32FImage, size: usize) -> Result<Tensor> {
     for p in rgb.pixels_mut() {
         for c in 0..3 {
             p[c] = (p[c] - [0.485, 0.456, 0.406][c]) / [0.229, 0.224, 0.225][c];
@@ -69,9 +100,9 @@ fn preprocess(path: &Path, size: usize) -> Result<Tensor> {
 }
 
 // Stream one projection at a time rather than retaining all 32 blocks in F32.
-struct Weights(Gguf);
+struct Weights<'a>(Gguf, Option<&'a Model>);
 
-impl Weights {
+impl Weights<'_> {
     fn get(&mut self, name: &str) -> Result<Tensor> {
         let info = self
             .0
@@ -99,9 +130,41 @@ impl Weights {
         Ok(Tensor::from_vec(values, shape, &Device::Cpu)?)
     }
 
+    fn project(&mut self, name: &str, x: &Tensor) -> Result<Tensor> {
+        let name = format!("{name}.weight");
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = self.1.and_then(|w| w.gpu.as_ref()) {
+            use crate::project::{Matrix, project};
+            let (rows, width) = x.dims2()?;
+            let info = self
+                .0
+                .tensors()
+                .get(&name)
+                .with_context(|| format!("missing {name}"))?;
+            let outputs = *info.dims.last().context("empty DINO shape")? as usize;
+            let kind = info.kind;
+            let bytes = self.0.read_tensor(&name)?;
+            let matrix = match kind {
+                Kind::F16 => Matrix::F16(&bytes),
+                Kind::F32 => Matrix::F32(&bytes),
+                _ => bail!("unsupported DINO dtype {kind:?} for {name}"),
+            };
+            let y = project(
+                gpu,
+                &x.flatten_all()?.to_vec1::<f32>()?,
+                matrix,
+                width,
+                outputs,
+            )
+            .with_context(|| format!("DINO projection {name}"))?;
+            return Ok(Tensor::from_vec(y, (rows, outputs), &Device::Cpu)?);
+        }
+        let w = self.get(&name)?.flatten_from(1)?;
+        Ok(x.matmul(&w.t()?)?)
+    }
+
     fn linear(&mut self, name: &str, x: &Tensor) -> Result<Tensor> {
-        let w = self.get(&format!("{name}.weight"))?.flatten_from(1)?;
-        let y = x.matmul(&w.t()?)?;
+        let y = self.project(name, x)?;
         Ok(y.broadcast_add(&self.get(&format!("{name}.bias"))?)?)
     }
 
@@ -152,13 +215,22 @@ impl Rope {
 }
 
 /// Return the concatenated normalized block features, retaining CLS and all four registers.
-pub fn encode(weights: &Path, image: &Path, size: usize) -> Result<Tensor> {
+pub fn encode(weights: &Path, image: &Path, size: usize, model: Option<&Model>) -> Result<Tensor> {
     ensure!(
         size > 0 && size.is_multiple_of(PATCH),
         "DINO size must be a positive multiple of 16"
     );
-    let mut w = Weights(Gguf::open(weights)?);
-    let patches = w.linear("patch_embed.proj", &preprocess(image, size)?)?;
+    encode_patches(weights, preprocess(image, size)?, size, model)
+}
+
+pub(crate) fn encode_texture(weights: &Path, image: &Path) -> Result<Tensor> {
+    let pixels = texture_image(&image::open(image)?.into_rgba8(), 1024)?;
+    encode_patches(weights, patches(pixels, 1024)?, 1024, None)
+}
+
+fn encode_patches(weights: &Path, pixels: Tensor, size: usize, model: Option<&Model>) -> Result<Tensor> {
+    let mut w = Weights(Gguf::open(weights)?, model);
+    let patches = w.linear("patch_embed.proj", &pixels)?;
     let cls = w.get("cls_token")?.squeeze(0)?;
     let registers = w.get("reg_token")?.squeeze(0)?;
     let mut x = Tensor::cat(&[cls, registers, patches], 0)?;
@@ -167,11 +239,14 @@ pub fn encode(weights: &Path, image: &Path, size: usize) -> Result<Tensor> {
     for i in 0..32 {
         let b = format!("blocks.{i}");
         let y = w.norm(&format!("{b}.norm1"), &x)?;
-        let qkv = y.matmul(&w.get(&format!("{b}.attn.qkv.weight"))?.t()?)?;
+        let qkv = w.project(&format!("{b}.attn.qkv"), &y)?;
         let q = rope.apply(&qkv.narrow(1, 0, WIDTH)?)?;
         let k = rope.apply(&qkv.narrow(1, WIDTH, WIDTH)?)?;
         let v = qkv.narrow(1, 2 * WIDTH, WIDTH)?.contiguous()?;
-        let y = attention(&q, &k, &v, HEADS)?;
+        let y = match w.1 {
+            Some(model) => crate::ops::model_attention(model, &q, &k, &v, HEADS)?,
+            None => crate::ops::attention(&q, &k, &v, HEADS)?,
+        };
         let y = w.linear(&format!("{b}.attn.proj"), &y)?;
         x = x.add(&y.broadcast_mul(&w.get(&format!("{b}.gamma_1"))?)?)?;
         let y = w.norm(&format!("{b}.norm2"), &x)?;
@@ -195,7 +270,7 @@ mod tests {
     fn encode_one_patch() -> Result<()> {
         let weights = std::env::var("DINO_GGUF")?;
         let image = std::env::var("DINO_IMAGE")?;
-        let x = encode(Path::new(&weights), Path::new(&image), PATCH)?;
+        let x = encode(Path::new(&weights), Path::new(&image), PATCH, None)?;
         assert_eq!(x.dims(), [PREFIX + 1, 5120]);
         assert!(x.to_vec2::<f32>()?.iter().flatten().all(|v| v.is_finite()));
         Ok(())

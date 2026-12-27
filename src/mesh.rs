@@ -36,6 +36,24 @@ fn bounds(points: &[Point]) -> (Point, Point) {
 
 /// Normalize a coarse mesh, then return occupied 8³ patches in xyz order.
 pub fn patches(mesh: &Mesh, resolution: usize, limit: usize) -> Result<Vec<[usize; 3]>> {
+    Ok(patch_grid(mesh, resolution, limit)?.coords)
+}
+
+pub(crate) struct PatchGrid {
+    pub coords: Vec<[usize; 3]>,
+    origin: Point,
+    span: f32,
+}
+
+impl PatchGrid {
+    pub fn restore(&self, mesh: &mut Mesh) {
+        for v in &mut mesh.vertices {
+            *v = from_fn(|i| self.origin[i] + v[i] * self.span);
+        }
+    }
+}
+
+pub(crate) fn patch_grid(mesh: &Mesh, resolution: usize, limit: usize) -> Result<PatchGrid> {
     ensure!(
         resolution >= 8 && resolution % 8 == 0,
         "Expected a multiple of 8"
@@ -59,10 +77,11 @@ pub fn patches(mesh: &Mesh, resolution: usize, limit: usize) -> Result<Vec<[usiz
         extent > 0. && extent.is_finite(),
         "Invalid coarse mesh extent"
     );
+    let origin: Point = from_fn(|i| lo[i] + (hi[i] - lo[i]) * 0.5);
     let centered: Vec<Point> = mesh
         .vertices
         .iter()
-        .map(|v| from_fn(|i| (v[i] - (lo[i] + hi[i]) * 0.5) * (1.9 / extent)))
+        .map(|v| from_fn(|i| (v[i] - origin[i]) * (1.9 / extent)))
         .collect();
     let size = (resolution - 1) as f32;
     let mut scale = 1.0;
@@ -120,7 +139,11 @@ pub fn patches(mesh: &Mesh, resolution: usize, limit: usize) -> Result<Vec<[usiz
         if occupied.len() <= limit {
             let mut coords: Vec<_> = occupied.into_iter().collect();
             coords.sort_unstable();
-            return Ok(coords);
+            return Ok(PatchGrid {
+                coords,
+                origin,
+                span: extent / (0.95 * scale),
+            });
         }
         ensure!(
             scale >= 1. / size,
@@ -388,6 +411,23 @@ fn fill_holes(mesh: &mut Mesh) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_inverts_normalization_and_preview_scaling() {
+        let source = Mesh {
+            vertices: vec![[3., 1., 2.], [7., 1., 2.], [3., 5., 2.]],
+            faces: vec![[0, 1, 2]],
+        };
+        for limit in [8, 64] {
+            let grid = patch_grid(&source, 32, limit).unwrap();
+            let mut decoded = Mesh {
+                vertices: vec![[0.; 3], [2. / grid.span, -2. / grid.span, 0.]],
+                faces: vec![],
+            };
+            grid.restore(&mut decoded);
+            assert_eq!(decoded.vertices, [[5., 3., 2.], [7., 1., 2.]]);
+        }
+    }
 
     #[test]
     fn normalized_triangle_dilates_into_both_z_patches() {

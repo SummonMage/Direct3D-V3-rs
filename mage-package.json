@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "executable": "direct3d-v3-texture",
+  "operations": {
+    "direct3d-v3.texture": {
+      "args": ["--image", "@image.png", "--mesh", "@mesh.glb", "--seed", "$seed", "--output", "!result.glb"],
+      "params": {"seed": "u32"}
+    }
+  }
+}

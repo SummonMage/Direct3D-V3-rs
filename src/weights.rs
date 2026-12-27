@@ -18,7 +18,7 @@ impl Weights {
         let (size, metadata) = SafeTensors::read_metadata(&bytes)?;
         ensure!(
             metadata.info("blocks.0.attn1.to_q.weight.q8").is_some(),
-            "expected Direct3D V3 1.1 W8G32 geometry weights"
+            "expected Direct3D V3 1.1 W8G32 weights"
         );
         #[cfg(not(feature = "vulkan"))]
         ensure!(!vulkan, "rebuild with --features vulkan");
@@ -38,7 +38,15 @@ impl Weights {
         self.metadata.info(name).is_some()
     }
 
-    fn data(&self, name: &str, ty: Dtype) -> Result<(&[u8], &[usize])> {
+    pub fn input_width(&self, name: &str) -> Result<usize> {
+        let info = self.metadata.info(&format!("{name}.weight.q8"))
+            .or_else(|| self.metadata.info(&format!("{name}.weight")))
+            .with_context(|| format!("missing projection {name}"))?;
+        ensure!(info.shape.len() == 2, "invalid projection {name}");
+        Ok(info.shape[1])
+    }
+
+    pub(crate) fn data(&self, name: &str, ty: Dtype) -> Result<(&[u8], &[usize])> {
         let info = self
             .metadata
             .info(name)
@@ -78,8 +86,7 @@ impl Weights {
             let values = crate::project::project(
                 gpu,
                 &x.flatten_all()?.to_vec1::<f32>()?,
-                q,
-                &scales,
+                crate::project::Matrix::Int8(q, &scales),
                 width,
                 out,
             )?;

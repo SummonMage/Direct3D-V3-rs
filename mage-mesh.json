@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "executable": "direct3d-refine",
+  "operations": {
+    "direct3d-v3.refine": {
+      "args": ["--image", "@image.png", "--mesh", "@mesh.glb", "--seed", "$seed", "--resolution", "$resolution", "--out", "!result.glb"],
+      "params": {"seed": "u32", "resolution": "u32"}
+    }
+  }
+}

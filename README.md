@@ -7,9 +7,12 @@ initial mesh, remove backgrounds, transfer materials or generate textures.
 
 Cargo fetches a pinned `MAGE-Inference-rs`. The `direct3d_v3::refine` library entry
 point and CLI share the same implementation. MAGE provides GGUF reading, seeded noise,
-Vulkan device management and attention. A WGSL kernel consumes signed INT8 weights
-with one float scale per 32 weights. Image encoding, sparse indexing, some tensor
-operations and mesh extraction run on CPU. This is not a GPU-resident pipeline.
+Vulkan device management and attention. Vulkan accelerates DINO projections and
+attention. Within device buffer and dispatch limits, the geometry transformer, image K/V
+cache, pixel decoder and guided sampler stay on the GPU until final SDF readback.
+Larger meshes use the streaming Vulkan path with host intermediates. Image
+preparation, sparse indexing, seeded noise generation and mesh extraction use
+the CPU.
 
 ## Checkpoints
 
@@ -30,12 +33,12 @@ target/release/direct3d-v3 dino.gguf shape.safetensors cutout.png coarse.glb ref
 ```
 
 Use an RGBA cutout; an RGB image is treated as opaque. Input is OBJ or uncompressed
-GLB. Output is a new, normalized geometry-only GLB, not an in-place update. For CPU,
+GLB. Output is a new geometry-only GLB, not an in-place update. For CPU,
 omit both `--features vulkan` and `--vulkan`.
 
-`--max-tokens` limits occupied patches by scaling down the mesh inside the voxel
-grid. This reduces detail and changes output scale; it is not lossless chunking.
-Start with `--max-tokens 1024` for a resource-limited trial. The default cap is not a
+The output is mapped back to the input mesh's position and scale. Lowering
+`--max-tokens` shrinks the object inside the voxel grid, losing surface detail.
+Use small limits only for performance trials. The default cap is not a
 memory guarantee. Larger stages (`--resolution 1024` or `1536`) need their own matching
 shape checkpoints and are unverified. Run one stage per invocation. No checkpoint
 metadata check distinguishes the three resolutions.

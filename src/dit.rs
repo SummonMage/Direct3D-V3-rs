@@ -8,7 +8,7 @@ const WIDTH: usize = 1536;
 const HEADS: usize = 16;
 const DEPTH: usize = 22;
 
-fn timestep(time: f32) -> Result<Tensor> {
+pub(crate) fn timestep(time: f32) -> Result<Tensor> {
     let half = WIDTH / 2;
     let mut values = vec![0f32; WIDTH];
     for i in 0..half {
@@ -57,8 +57,20 @@ pub fn predict(
     cond: &Tensor,
     time: f32,
 ) -> Result<Tensor> {
+    predict_patches(w, coords, x, x, cond, time)
+}
+
+pub fn predict_patches(
+    w: &Weights,
+    coords: &[[usize; 3]],
+    x: &Tensor,
+    pixels: &Tensor,
+    cond: &Tensor,
+    time: f32,
+) -> Result<Tensor> {
+    let (count, width) = x.dims2()?;
     ensure!(
-        x.dims2()? == (coords.len(), 512),
+        count == coords.len() && matches!(width, 512 | 1536 | 2048),
         "expected one 8³ patch per coordinate"
     );
     ensure!(
@@ -100,7 +112,7 @@ pub fn predict(
             skips.push(s.clone());
         }
     }
-    crate::decoder::decode(w, coords, x, &s)
+    crate::decoder::decode(w, coords, pixels, &s)
 }
 
 #[cfg(test)]
