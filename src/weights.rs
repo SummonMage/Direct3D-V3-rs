@@ -9,7 +9,7 @@ pub struct Weights {
     offset: usize,
     metadata: Metadata,
     #[cfg(feature = "vulkan")]
-    pub gpu: Option<mage_inference::gpu::Vulkan>,
+    pub gpu: Option<std::sync::Arc<mage_inference::candle09::dispatch::Vulkan>>,
 }
 
 impl Weights {
@@ -29,7 +29,7 @@ impl Weights {
             metadata,
             #[cfg(feature = "vulkan")]
             gpu: vulkan
-                .then(|| mage_inference::gpu::Vulkan::open(None, false))
+                .then(mage_inference::candle09::dispatch::Vulkan::shared)
                 .transpose()?,
         })
     }

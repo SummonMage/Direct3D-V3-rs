@@ -34,7 +34,7 @@ pub fn model_attention(
         let channels = width / heads;
         let size = width * rows.max(keys) * 4;
         if rows.max(keys) <= 65535
-            && size <= gpu.device().limits().max_storage_buffer_binding_size as usize
+            && size <= gpu.limits().max_storage_buffer_binding_size as usize
         {
             let pack = |a: &Tensor| {
                 a.reshape(((), heads, channels))?
@@ -59,40 +59,8 @@ pub fn model_attention(
     attention(q, k, v, heads)
 }
 
-// Bound the temporary score tensor even for large sparse windows.
 pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, heads: usize) -> Result<Tensor> {
-    let (rows, width) = q.dims2()?;
-    let keys = k.dim(0)?;
-    ensure!(
-        heads > 0
-            && width % heads == 0
-            && rows > 0
-            && keys > 0
-            && k.dims2()? == (keys, width)
-            && v.dims() == k.dims(),
-        "invalid attention shape"
-    );
-    let d = width / heads;
-    let split = |x: &Tensor| x.reshape(((), heads, d))?.transpose(0, 1)?.contiguous();
-    let (q, k, v) = (split(q)?, split(k)?.transpose(1, 2)?, split(v)?);
-    let chunk = (4_194_304 / (heads * keys)).clamp(1, 512);
-    let mut result = vec![];
-    for i in (0..rows).step_by(chunk) {
-        let scores = (q
-            .narrow(1, i, chunk.min(rows - i))?
-            .contiguous()?
-            .matmul(&k)?
-            / (d as f64).sqrt())?;
-        let exp = scores.broadcast_sub(&scores.max_keepdim(2)?)?.exp()?;
-        let p = exp.broadcast_div(&exp.sum_keepdim(2)?)?;
-        result.push(
-            p.matmul(&v)?
-                .transpose(0, 1)?
-                .contiguous()?
-                .reshape(((), width))?,
-        );
-    }
-    Ok(Tensor::cat(&result, 0)?)
+    Ok(mage_inference::candle09::geometry::attention(q, k, v, heads)?)
 }
 
 // The final one or two complex channels are unrotated when head_dim/2

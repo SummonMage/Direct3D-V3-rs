@@ -118,8 +118,8 @@ impl Graph<'_> {
     pub(super) fn activation(&mut self, x: &Buffer, gelu: bool) -> Result<Buffer> {
         let n = x.size() as usize / 4;
         let groups = n.div_ceil(256) as u32;
-        let y = self.alloc(n);
-        self.run(
+        let y = self.commands.alloc(n)?;
+        self.commands.run(
             ACTIVATION,
             if gelu { "gelu" } else { "silu" },
             &[x, &y],
@@ -138,8 +138,8 @@ impl Graph<'_> {
         let weight = self.weight(&format!("{p}.weight"))?;
         let bias = self.weight(&format!("{p}.bias"))?;
         let n = x.size() as usize / 4;
-        let y = self.alloc(n);
-        self.run(
+        let y = self.commands.alloc(n)?;
+        self.commands.run(
             NORM,
             entry,
             &[x, &weight, &bias, ada, &y],
@@ -164,7 +164,7 @@ impl Graph<'_> {
         let t = crate::dit::timestep(time)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        let t = self.upload(bytemuck::cast_slice(&t));
+        let t = self.commands.upload(bytemuck::cast_slice(&t))?;
         let t = self.linear("t_embedder.mlp.0", &t)?;
         let t = self.activation(&t, true)?;
         let t = self.linear("t_embedder.mlp.2", &t)?;
@@ -177,38 +177,36 @@ impl Graph<'_> {
             let ada = self.linear(&format!("{p}.adaLN_modulation.1"), &t)?;
             if i > DEPTH / 2 {
                 let skip = skips.pop().expect("paired encoder block");
-                let joined = self.alloc(rows * WIDTH * 2);
-                self.run(COMBINE, "join", &[&skip, &s, &joined], groups)?;
+                let joined = self.commands.alloc(rows * WIDTH * 2)?;
+                self.commands.run(COMBINE, "join", &[&skip, &s, &joined], groups)?;
                 s = self.linear(&format!("{p}.skip_linear"), &joined)?;
                 s = self.dit_norm(&format!("{p}.skip_norm"), &s, &ada, "plain")?;
             }
 
             let h = self.dit_norm(&format!("{p}.norm1"), &s, &ada, "attention")?;
             let h = self.self_attention(&format!("{p}.attn1"), &h, coords)?;
-            let a = self.alloc(rows * WIDTH);
-            self.run(COMBINE, "attention", &[&s, &h, &a, &ada], groups)?;
+            let a = self.commands.alloc(rows * WIDTH)?;
+            self.commands.run(COMBINE, "attention", &[&s, &h, &a, &ada], groups)?;
 
             let h = self.dit_norm(&format!("{p}.norm2"), &a, &ada, "plain")?;
             let h = self.cross_attention(&format!("{p}.attn2"), &h, cond, rows, null)?;
-            let b = self.alloc(rows * WIDTH);
-            self.run(COMBINE, "cross", &[&a, &h, &b], groups)?;
+            let b = self.commands.alloc(rows * WIDTH)?;
+            self.commands.run(COMBINE, "cross", &[&a, &h, &b], groups)?;
 
             let h = self.dit_norm(&format!("{p}.norm3"), &b, &ada, "mlp")?;
             let h = self.linear(&format!("{p}.mlp.fc1"), &h)?;
             let h = self.activation(&h, true)?;
             let h = self.linear(&format!("{p}.mlp.fc2"), &h)?;
-            s = self.alloc(rows * WIDTH);
-            self.run(COMBINE, "mlp", &[&b, &h, &s, &ada], groups)?;
+            s = self.commands.alloc(rows * WIDTH)?;
+            self.commands.run(COMBINE, "mlp", &[&b, &h, &s, &ada], groups)?;
             if i > 0 && i < DEPTH / 2 {
                 skips.push(s.clone());
             }
-            self.flush();
+            self.commands.flush();
             // Reclaim temporary activations before the queue grows to an
             // entire guided step. No tensor mapping or host copies.
             if rows > 4096 || i % 4 == 3 {
-                self.gpu
-                    .device()
-                    .poll(wgpu::PollType::wait_indefinitely())?;
+                self.gpu.wait()?;
             }
         }
         Ok(s)

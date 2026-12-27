@@ -37,7 +37,7 @@ impl Graph<'_> {
                     phase.extend([1., 0.]);
                 }
             }
-            let buf = self.upload(bytemuck::cast_slice(&phase));
+            let buf = self.commands.upload(bytemuck::cast_slice(&phase))?;
             self.cache.insert(phase_key.clone(), buf);
         }
         // One descriptor per eight queries in a window. Both shifted and
@@ -66,8 +66,8 @@ impl Graph<'_> {
                     ids.extend(group);
                 }
             }
-            let indices = self.upload(bytemuck::cast_slice(&ids));
-            let descriptors = self.upload(bytemuck::cast_slice(&tiles));
+            let indices = self.commands.upload(bytemuck::cast_slice(&ids))?;
+            let descriptors = self.commands.upload(bytemuck::cast_slice(&tiles))?;
             self.cache.insert(ids_key.clone(), indices);
             self.cache.insert(key.clone(), descriptors);
         }
@@ -78,8 +78,8 @@ impl Graph<'_> {
         let v = self.linear(&format!("{p}.to_v"), x)?;
         self.normalize_heads(p, "q", &q, Some(&phase))?;
         self.normalize_heads(p, "k", &k, Some(&phase))?;
-        let out = self.alloc(rows * 16 * d);
-        self.run(
+        let out = self.commands.alloc(rows * 16 * d)?;
+        self.commands.run(
             ATTEND,
             "attend",
             &[&q, &k, &v, &tiles, &ids, &out],
@@ -113,10 +113,10 @@ impl Graph<'_> {
         }
         let k = self.cache[&kk].clone();
         let v = self.cache[&vk].clone();
-        let out = self.alloc(rows * 1536);
+        let out = self.commands.alloc(rows * 1536)?;
         // A single zero descriptor selects dense attention, with no gather.
-        let dense = self.upload(&[0; 16]);
-        self.run(
+        let dense = self.commands.upload(&[0; 16])?;
+        self.commands.run(
             ATTEND,
             "attend",
             &[&q, &k, &v, &dense, &dense, &out],
@@ -135,13 +135,14 @@ impl Graph<'_> {
         let gain = self.weight(&format!("{p}.{name}_norm.weight"))?;
         let rows = x.size() / (16 * gain.size());
         ensure!(rows > 0 && rows <= 65535, "invalid attention rows {rows}");
-        let dummy = self.upload(&[0; 8]);
-        self.run(
+        let dummy = self.commands.upload(&[0; 8])?;
+        self.commands.run(
             NORMALIZE,
             "normalize_heads",
             &[x, &gain, phase.unwrap_or(&dummy)],
             [rows as u32, 16, 1],
-        )
+        )?;
+        Ok(())
     }
 }
 

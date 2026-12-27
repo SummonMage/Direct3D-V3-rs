@@ -2,7 +2,7 @@
 use crate::Weights;
 use anyhow::{Result, ensure};
 use candle_core::{Device, Tensor};
-use mage_inference::candle::dispatch::{Buffer, Graph, Vulkan};
+use mage_inference::candle09::dispatch::{Buffer, Graph, Vulkan};
 
 const SHADER: &str = r#"
 @group(0) @binding(0) var<storage, read> x: array<f32>;

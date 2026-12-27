@@ -32,6 +32,7 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let session = mage_inference::runtime::Session::enter().map_err(anyhow::Error::msg)?;
     ensure!(!args.output.try_exists()?, "output already exists");
     ensure!(
         args.output
@@ -45,7 +46,7 @@ fn main() -> Result<()> {
         guidance: args.guidance,
         seed: args.seed,
         max_tokens: args.max_tokens,
-        vulkan: args.vulkan,
+        vulkan: args.vulkan || (session.gib() > 0 && session.backend() == "vulkan"),
     };
     let coarse = io::load(&args.coarse)?;
     let result = refine(

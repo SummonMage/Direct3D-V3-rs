@@ -1,6 +1,6 @@
 //! W8G32 and packed floating-point projections. Each group computes 32×32 outputs.
 use anyhow::{Result, ensure};
-use mage_inference::candle::dispatch::{Graph, Vulkan};
+use mage_inference::candle09::dispatch::{Graph, Vulkan};
 
 pub(crate) const SHADER: &str = r#"
 @group(0) @binding(0) var<storage, read> x: array<vec4f>;

@@ -96,7 +96,7 @@ impl Graph<'_> {
             }
         }
         data.resize(data.len().next_multiple_of(4), 0.);
-        let params = self.upload(bytemuck::cast_slice(&data));
+        let params = self.commands.upload(bytemuck::cast_slice(&data))?;
         self.cache.insert(key, params.clone());
         Ok(params)
     }
@@ -118,9 +118,9 @@ impl Graph<'_> {
         let groups = [(count / 128) as u32, 1, 1];
         let s = self.activation(s, false)?;
         let input = self.pixel_params("decoder.input_proj", &[("", 4, 4)])?;
-        let mut pixels = self.alloc(count * 4);
-        self.run(PIXEL, "expand_pixel", &[x, &input, &pixels], groups)?;
-        let mut scratch = self.alloc(count * 4);
+        let mut pixels = self.commands.alloc(count * 4)?;
+        self.commands.run(PIXEL, "expand_pixel", &[x, &input, &pixels], groups)?;
+        let mut scratch = self.commands.alloc(count * 4)?;
         for block in 0..2 {
             let prefix = format!("decoder.res_blocks.{block}");
             let params = self.pixel_params(
@@ -133,7 +133,7 @@ impl Graph<'_> {
                 ],
             )?;
             let m = self.linear(&format!("{prefix}.adaLN_modulation.1"), &s)?;
-            self.run(
+            self.commands.run(
                 PIXEL,
                 "compact_pixel",
                 &[&pixels, &params, &scratch, &m],
@@ -142,7 +142,7 @@ impl Graph<'_> {
             let compact = self.linear(&format!("{prefix}.compact_proj"), &scratch)?;
             let attended = self.self_attention(&format!("{prefix}.attn1"), &compact, coords)?;
             let delta = self.linear(&format!("{prefix}.compact_unproj"), &attended)?;
-            self.run(
+            self.commands.run(
                 PIXEL,
                 "residual_pixel",
                 &[&pixels, &params, &scratch, &m, &delta],
@@ -151,8 +151,8 @@ impl Graph<'_> {
             std::mem::swap(&mut pixels, &mut scratch);
         }
         let output = self.pixel_params("decoder.final_layer.linear", &[("", 4, 1)])?;
-        let sdf = self.alloc(count);
-        self.run(PIXEL, "final_pixel", &[&pixels, &output, &sdf], groups)?;
+        let sdf = self.commands.alloc(count)?;
+        self.commands.run(PIXEL, "final_pixel", &[&pixels, &output, &sdf], groups)?;
         Ok(sdf)
     }
 }
